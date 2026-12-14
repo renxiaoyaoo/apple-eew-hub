@@ -5,6 +5,7 @@ from app.config import default_system_config, set_system_config
 from app.core import (
     ARRIVAL_TASKS,
     BACKGROUND_TASKS,
+    _already_notified_by_other_source,
     decide_for_device,
     process_event,
     public_device,
@@ -55,6 +56,34 @@ def test_decision_matches_drill_thresholds():
     assert decision.should_push is True
     assert decision.reason == "test drill"
     assert decision.intensity_text == "明显有感"
+
+
+@pytest.mark.parametrize("changes, expected", [
+    ({}, True),
+    ({"source": "cenc_eew"}, False),
+    ({"origin_time": "2026-12-14T05:14:20+08:00"}, False),
+    ({"latitude": 37.0}, False),
+    ({"magnitude": 3.0}, False),
+    ({"test": True}, False),
+])
+def test_late_cross_source_notification_match(tmp_path, changes, expected):
+    db = Database(tmp_path / "match.sqlite3")
+    db.init()
+    original = event(event_id="local", source="cenc_eew", test=False,
+                     origin_time="2026-12-14T05:13:19+08:00", latitude=35.796,
+                     longitude=105.355, magnitude=5.9)
+    anyio.run(process_event, db, original)
+    db.execute("INSERT INTO pushes (event_id, device_id, channel, ok, message, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+               ("local", 1, "bark", 1, "ok", "now"))
+    later = original.model_copy(update={"event_id": "global", "source": "emsc_global",
+                                       "origin_time": "2026-12-13T21:13:20.59Z",
+                                       "latitude": 35.8705, "magnitude": 5.8, **changes})
+    with db.transaction() as conn:
+        assert _already_notified_by_other_source(conn, later, 1) is expected
+        assert not _already_notified_by_other_source(conn, later, 2)
+    db.execute("UPDATE pushes SET ok=0, message='failed'")
+    with db.transaction() as conn:
+        assert not _already_notified_by_other_source(conn, later, 1)
 
 
 def test_test_drill_pushes_even_below_threshold():
@@ -275,8 +304,16 @@ async def test_process_event_sends_initial_and_arrival_push(tmp_path, monkeypatc
         ),
     )
 
-    await process_event(db, event(), {"distance_km": 199, "countdown_seconds": 1, "intensity": 3})
+    original = event(source="cenc_eew", test=False)
+    await process_event(db, original, {"distance_km": 199, "countdown_seconds": 1, "intensity": 3})
     await anyio.sleep(1.2)
+
+    supplement = original.model_copy(update={"event_id": "global-supplement", "source": "emsc_global"})
+    for _ in range(2):
+        decisions = await process_event(db, supplement, {"distance_km": 199, "countdown_seconds": 0, "intensity": 3})
+        assert not decisions[0].should_push
+        assert decisions[0].reason == "already notified by another source"
+    assert db.one("SELECT event_id FROM events WHERE event_id = ?", (supplement.event_id,))
 
     rows = db.query("SELECT push_phase, ok, message FROM pushes ORDER BY id")
     assert [row["push_phase"] for row in rows] == ["initial", "arrival"]

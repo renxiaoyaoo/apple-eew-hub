@@ -12,6 +12,7 @@ from .geo import (
     estimate_intensity,
     haversine_km,
     intensity_text,
+    parse_dt,
     wave_status,
 )
 from .models import Decision, EarthquakeEvent, utc_now
@@ -158,6 +159,29 @@ def _has_push_conn(conn, event_id: str, device_id: int, phase: str) -> bool:
             (event_id, device_id, phase),
         ).fetchone()
     )
+
+
+def _already_notified_by_other_source(conn, event: EarthquakeEvent, device_id: int) -> bool:
+    if event.test:
+        return False
+    rows = conn.execute(
+        """
+        SELECT DISTINCT e.origin_time, e.latitude, e.longitude, e.magnitude
+        FROM events e JOIN pushes p ON p.event_id = e.event_id
+        WHERE e.test = 0 AND e.source != ? AND e.event_id != ?
+          AND p.device_id = ? AND (p.ok = 1 OR p.message = 'pending')
+          AND ABS(julianday(e.origin_time) - julianday(?)) <= 30.0 / 86400
+        """,
+        (event.source, event.event_id, device_id, event.origin_time),
+    ).fetchall()
+    for row in rows:
+        if abs((parse_dt(event.origin_time) - parse_dt(row["origin_time"])).total_seconds()) > 30:
+            continue
+        if abs(event.magnitude - row["magnitude"]) > 1:
+            continue
+        if haversine_km(event.latitude, event.longitude, row["latitude"], row["longitude"]) <= 30:
+            return True
+    return False
 
 
 def cancel_arrival_push(event_id: str, device_id: int) -> bool:
@@ -359,6 +383,8 @@ async def process_event(db: Database, event: EarthquakeEvent, override: dict | N
         )
         for device in devices:
             decision = decide_for_device(event, device, override)
+            if decision.should_push and decision.arrival_seconds <= 0 and _already_notified_by_other_source(conn, event, device["id"]):
+                decision = decision.model_copy(update={"should_push": False, "reason": "already notified by another source"})
             decisions.append(decision)
             already_pushed = _has_push_conn(conn, event.event_id, device["id"], "initial")
             conn.execute(
